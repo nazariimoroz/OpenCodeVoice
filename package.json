@@ -1,0 +1,11 @@
+{
+  "name": "opencode-voise",
+  "private": true,
+  "type": "module",
+  "exports": {
+    "./tui": "./tui.js"
+  },
+  "scripts": {
+    "test": "node --test"
+  }
+}
