@@ -8,7 +8,7 @@ from unittest.mock import Mock, patch
 from worker import (
     ButtonState, Hold, UnsupportedSpeechLanguage, WM_MBUTTONDOWN, WM_MBUTTONUP,
     WM_XBUTTONDOWN, WM_XBUTTONUP, capture_loop, main, parse_languages,
-    transcribe_loop, transcribe_text,
+    protected_events, transcribe_loop, transcribe_text,
 )
 
 
@@ -28,20 +28,17 @@ class ButtonStateTests(unittest.TestCase):
         self.assertTrue(self.button.handle(WM_XBUTTONUP, BACK))
         self.assertTrue(self.events.empty())
 
-    def test_press_and_release_share_id_and_repeats_are_ignored(self):
-        self.assertTrue(self.button.handle(WM_XBUTTONDOWN, BACK))
-        self.assertTrue(self.button.handle(WM_XBUTTONDOWN, BACK))
-        kind, first = self.events.get_nowait()
-        self.assertEqual((kind, first.id), ("down", 1))
-        self.assertFalse(first.released.is_set())
+    def test_callback_enqueues_only_edges_without_writing_stdout(self):
+        button = ButtonState(self.events, clock=Mock(side_effect=[0, .6]))
+        with patch("worker.emit") as emit, patch("builtins.print") as print_:
+            self.assertTrue(button.handle(WM_XBUTTONDOWN, BACK))
+            self.assertTrue(button.handle(WM_XBUTTONDOWN, BACK))
+            self.assertTrue(button.handle(WM_XBUTTONUP, BACK))
+        emit.assert_not_called()
+        print_.assert_not_called()
+        self.assertEqual(self.events.get_nowait(), ("down", 0))
+        self.assertEqual(self.events.get_nowait(), ("up", .6))
         self.assertTrue(self.events.empty())
-        self.assertTrue(self.button.handle(WM_XBUTTONUP, BACK))
-        self.assertEqual(self.events.get_nowait(), ("up", first))
-        self.assertTrue(first.released.is_set())
-        self.assertTrue(self.button.handle(WM_XBUTTONDOWN, BACK))
-        kind, second = self.events.get_nowait()
-        self.assertEqual((kind, second.id), ("down", 2))
-        self.assertFalse(second.released.is_set())
 
     def test_forward_and_middle_only_suppress_the_selected_button(self):
         clicks = [
@@ -56,48 +53,38 @@ class ButtonStateTests(unittest.TestCase):
                 with self.subTest(selected=selected, clicked=name):
                     self.assertEqual(button.handle(down, data), selected == name)
                     self.assertEqual(button.handle(up, data), selected == name)
-            kind, hold = events.get_nowait()
-            self.assertEqual(kind, "down")
-            self.assertEqual(events.get_nowait(), ("up", hold))
-            self.assertTrue(hold.released.is_set())
+            self.assertEqual(events.get_nowait()[0], "down")
+            self.assertEqual(events.get_nowait()[0], "up")
             self.assertTrue(events.empty())
 
     def test_double_tap_cancels_only_latest_long_hold_and_once(self):
         clock = Mock(side_effect=[0, .6, 1, 1.6, 2, 2.08, 2.3, 2.4, 2.5, 2.6, 2.7, 2.8])
         button = ButtonState(self.events, "forward", clock=clock)
 
-        def click():
+        for _ in range(6):
             button.handle(WM_XBUTTONDOWN, FORWARD)
             self.assertFalse(button.handle(WM_XBUTTONUP, BACK))
             button.handle(WM_XBUTTONUP, FORWARD)
-            _, hold = self.events.get_nowait()
-            self.assertEqual(self.events.get_nowait(), ("up", hold))
-            return hold
-
-        prior, target = click(), click()
+        self.events.put(None)
+        logical = list(protected_events(self.events, clock=lambda: 3))
+        prior, target = logical[0][1], logical[2][1]
         self.assertFalse(prior.tap)
         self.assertFalse(target.tap)
-        with patch("worker.emit") as emit, patch("builtins.print") as print_:
-            self.assertTrue(click().tap)
-            self.assertTrue(self.events.empty())
-            with patch.object(target, "_lock", None):
-                self.assertTrue(click().tap)
-            self.assertEqual(self.events.get_nowait(), ("cancelled", target))
-            click()
-            click()
-        emit.assert_not_called()
-        print_.assert_not_called()
+        self.assertEqual([event for event in logical if event[0] == "cancelled"],
+                         [("cancelled", target)])
         self.assertTrue(target.cancelled.is_set())
         self.assertFalse(prior.cancelled.is_set())
         self.assertTrue(self.events.empty())
 
     def test_wide_gap_does_not_cancel_and_long_hold_resets_tap_sequence(self):
-        clock = Mock(side_effect=[0, .6, 1, 1.08, 1.5, 1.6, 1.7, 2.2, 2.3, 2.4])
+        clock = Mock(side_effect=[0, .6, 1, 1.08, 1.5, 1.6, 1.7, 2.2, 2.4, 2.5])
         button = ButtonState(self.events, clock=clock)
         for _ in range(5):
             button.handle(WM_XBUTTONDOWN, BACK)
             button.handle(WM_XBUTTONUP, BACK)
-        self.assertEqual([self.events.get_nowait()[0] for _ in range(10)], ["down", "up"] * 5)
+        self.events.put(None)
+        logical = protected_events(self.events, clock=lambda: 3)
+        self.assertEqual([kind for kind, _ in logical], ["down", "up"] * 5)
         self.assertTrue(self.events.empty())
 
 
@@ -163,16 +150,15 @@ class LanguageTests(unittest.TestCase):
 
 
 class CaptureTests(unittest.TestCase):
-    def test_released_tap_never_opens_or_reports_short(self):
+    def test_released_tap_never_queues_or_reports_short(self):
         events, jobs = queue.SimpleQueue(), queue.SimpleQueue()
         button = ButtonState(events, clock=Mock(side_effect=[0, 0.1]))
         button.handle(WM_XBUTTONDOWN, BACK)
         button.handle(WM_XBUTTONUP, BACK)
         events.put(None)
         sent = []
-        with patch("worker.open_capture") as open_:
-            capture_loop(events, jobs, None, lambda *event: sent.append(event))
-        open_.assert_not_called()
+        with patch("worker.open_capture", return_value=(Mock(), 16000)):
+            capture_loop(protected_events(events), jobs, None, lambda *event: sent.append(event))
         self.assertEqual(sent, [("down", 1), ("up", 1)])
         self.assertTrue(jobs.empty())
 
@@ -195,12 +181,70 @@ class CaptureTests(unittest.TestCase):
             return FakeStream(), 48000
 
         with patch("worker.open_capture", fake_open):
-            capture_loop(events, jobs, None, lambda kind, *_: order.append(kind))
+            capture_loop(iter(events.get, None), jobs, None, lambda kind, *_: order.append(kind))
         self.assertEqual(order, ["down", "close", "up", "processing"])
         queued = jobs.get_nowait()
         self.assertIs(queued, hold)
         chunks, rate = queued.take_audio()
         self.assertEqual((len(chunks[0]), rate), (9600, 48000))
+
+    def test_brief_repress_reuses_stream_and_expires_once_without_another_edge(self):
+        events = Mock()
+        events.get.side_effect = [
+            ("down", 1.0), ("up", 1.5), ("down", 1.52), ("up", 2.0),
+            queue.Empty, None,
+        ]
+        jobs = queue.SimpleQueue()
+        sent = Mock()
+        stream = Mock()
+
+        def fake_open(_sd, _hold, chunks):
+            chunks.append([0] * 4000)
+            return stream, 16000
+
+        with patch("worker.open_capture", side_effect=fake_open) as open_:
+            capture_loop(protected_events(events, clock=Mock(side_effect=[1.5, 2.0])),
+                         jobs, None, sent)
+        open_.assert_called_once()
+        stream.close.assert_called_once()
+        self.assertEqual([call.args for call in sent.call_args_list],
+                         [("down", 1), ("up", 1), ("processing", 1)])
+        self.assertEqual(jobs.get_nowait().id, 1)
+        self.assertTrue(jobs.empty())
+        self.assertAlmostEqual(events.get.call_args_list[4].kwargs["timeout"], .14)
+
+    def test_double_tap_after_grace_cancels_the_protected_recording(self):
+        events = queue.SimpleQueue()
+        for edge in [("down", 1.0), ("up", 1.5), ("down", 1.52), ("up", 2.0),
+                     ("down", 2.2), ("up", 2.25), ("down", 2.28), ("up", 2.33), None]:
+            events.put(edge)
+        jobs, sent = queue.SimpleQueue(), Mock()
+
+        def fake_open(_sd, _hold, chunks):
+            chunks.append([0] * 4000)
+            return Mock(), 16000
+
+        with patch("worker.open_capture", side_effect=fake_open):
+            capture_loop(protected_events(events, clock=lambda: 3), jobs, None, sent)
+        hold = jobs.get_nowait()
+        self.assertEqual(hold.id, 1)
+        self.assertTrue(hold.cancelled.is_set())
+        self.assertIsNone(hold.take_audio())
+        self.assertIn(("processing", 1), [call.args for call in sent.call_args_list])
+        self.assertEqual([call.args for call in sent.call_args_list if call.args[0] == "cancelled"],
+                         [("cancelled", 1)])
+        self.assertTrue(jobs.empty())
+
+    def test_eof_during_release_grace_closes_without_queuing_audio(self):
+        events, jobs = queue.SimpleQueue(), queue.SimpleQueue()
+        for edge in [("down", 1.0), ("up", 1.5), None]:
+            events.put(edge)
+        stream, sent = Mock(), Mock()
+        with patch("worker.open_capture", return_value=(stream, 16000)):
+            capture_loop(protected_events(events, clock=lambda: 1.5), jobs, None, sent)
+        sent.assert_called_once_with("down", 1)
+        stream.close.assert_called_once()
+        self.assertTrue(jobs.empty())
 
 
 class CancellationTests(unittest.TestCase):
@@ -209,7 +253,7 @@ class CancellationTests(unittest.TestCase):
         events = queue.SimpleQueue()
         events.put(("cancelled", hold))
         events.put(None)
-        capture_loop(events, queue.SimpleQueue(), None, sent)
+        capture_loop(iter(events.get, None), queue.SimpleQueue(), None, sent)
 
     def test_queued_cancel_releases_audio_and_skips_decode_but_keeps_earlier_job(self):
         jobs = queue.SimpleQueue()

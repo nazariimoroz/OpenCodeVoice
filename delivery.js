@@ -20,16 +20,24 @@ function composer(root) {
 
 function target(context) {
   const route = context.ui.router.current()
-  if (route?.type !== "session" || !route.sessionID) return
+  let routeKey
+  if (route?.type === "session" && route.sessionID) {
+    routeKey = `session:${route.sessionID}`
+  } else if (route?.type === "home") {
+    const location = route.location ?? context.data?.location?.default?.() ?? context.location
+    routeKey = `home:${JSON.stringify([location?.directory, location?.workspaceID])}`
+  } else {
+    return
+  }
   const input = composer(context.renderer.root)
   if (!input) return
-  return { session: route.sessionID, input }
+  return { routeKey, input }
 }
 
 function removeAppend(context, append) {
-  const { input, session, before, suffix, start, end, changed } = append
+  const { input, routeKey, before, suffix, start, end, changed } = append
   const current = target(context)
-  if (current?.session !== session || current.input !== input || input.plainText !== before + suffix || changed()) {
+  if (current?.routeKey !== routeKey || current.input !== input || input.plainText !== before + suffix || changed()) {
     return false
   }
   // OpenTUI offsets are display cells, not JS string indexes. Validate both
@@ -89,10 +97,10 @@ export function createDelivery(context, notify) {
       if (!text) return "No speech recognized"
       const current = target(context)
       if (!start) {
-        notify("OpenCode Voice: open an existing session with its composer visible before recording.")
+        notify("OpenCode Voice: open a new chat or an existing session with its prompt visible before recording.")
         return "Text recognized, but no composer was available"
       }
-      if (current?.session !== start.session || current.input !== start.input) {
+      if (current?.routeKey !== start.routeKey || current.input !== start.input) {
         notify("OpenCode Voice: draft changed; transcription was not inserted.")
         return "Text recognized, but the draft changed"
       }
@@ -111,7 +119,7 @@ export function createDelivery(context, notify) {
       const canWatch = typeof input.on === "function" && typeof input.off === "function"
       if (canWatch) input.on("line-info-change", onChange)
       latestAppend = {
-        id: event.id, session: current.session, input, before, suffix, start: offset,
+        id: event.id, routeKey: current.routeKey, input, before, suffix, start: offset,
         changed: () => !canWatch || changes > 1,
         detach: () => { if (canWatch) input.off("line-info-change", onChange) },
       }

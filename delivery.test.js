@@ -79,6 +79,30 @@ test("refuses ambiguous visible composers", () => {
   assert.equal(warnings.length, 1)
 })
 
+test("a newly launched TUI can dictate into the new-chat prompt without creating a session", () => {
+  const { receive, route, inserted, warnings } = fixture()
+  route.type = "home"
+  route.location = { directory: "D:/repo" }
+  receive({ type: "down", id: 1 })
+  receive({ type: "text", id: 1, text: "new chat draft" })
+  assert.deepEqual(inserted, [" new chat draft"])
+  assert.deepEqual(warnings, [])
+})
+
+test("new-chat dictation cannot follow a workspace or route change", () => {
+  const { receive, route, inserted, warnings } = fixture()
+  route.type = "home"
+  route.location = { directory: "D:/repo", workspaceID: "one" }
+  receive({ type: "down", id: 1 })
+  route.location.workspaceID = "two"
+  receive({ type: "text", id: 1, text: "wrong workspace" })
+  receive({ type: "down", id: 2 })
+  route.type = "session"
+  receive({ type: "text", id: 2, text: "wrong route" })
+  assert.deepEqual(inserted, [])
+  assert.equal(warnings.length, 2)
+})
+
 test("cancellation prevents stale text while an unrelated hold can still deliver", () => {
   const { receive, input, inserted, warnings } = fixture()
   receive({ type: "down", id: 1 })

@@ -11,11 +11,16 @@ uv venv --python 3.12
 uv pip install --python .venv\Scripts\python.exe -r requirements.txt
 ```
 
-In `~/.config/opencode/cli.json`, add `C:/path/to/OpenCodeVoice` to the existing `plugins` array (use your actual checkout path). Open a fresh OpenCode TUI and leave an existing session with its composer visible. You can then use Back from another app without bringing OpenCode to the foreground. Stop the TUI to restore ordinary Back. The first transcription downloads the model from Hugging Face; subsequent recognition is local. No API key, audio uploads, or always-on recording.
+In `~/.config/opencode/cli.json`, add `C:/path/to/OpenCodeVoice` to the existing `plugins` array (use your actual checkout path). Open a fresh OpenCode TUI with the new-chat prompt or an existing session's composer visible. You can then use Back from another app without bringing OpenCode to the foreground. Exit all OpenCode TUIs to restore ordinary Back. The first transcription downloads the model from Hugging Face; subsequent recognition is local. No API key, audio uploads, or always-on recording.
 
 ## Current limits
 
-- One TUI process at a time; tabs inside that process can be used. OpenCode Desktop is not supported.
+- The last focused OpenCode TUI owns push-to-talk. Switching temporarily to
+  another app does not clear ownership. Closing that TUI gives ownership back
+  to the most recently focused remaining TUI; if focus events are unavailable,
+  launch order is the fallback. Switching focus does not restart the shared
+  mouse hook or model. A recording in progress does not move between TUIs.
+  OpenCode Desktop is not supported.
 - Insertion deliberately fails closed if the composer or session changes during recording or transcription. The initial version does not keep a transcript history.
 - The composer check uses OpenCode 2.6.x TUI implementation details rather than a public draft API. Recheck after upgrading OpenCode. Windows secure desktops and some mouse drivers may not expose Back as `XButton1`.
 - The microphone opens on press, so leave a brief beat before speaking.
@@ -42,6 +47,11 @@ After dictating, tap the configured mouse button twice quickly to cancel the
 last dictation. It will not be inserted if it is still processing. If it was
 already inserted, the plugin only removes it from the original, unchanged
 draft; it does not edit a message that was sent.
+
+An established recording has a 140 ms release grace period. Repressing within
+that gap keeps the same recording open; otherwise it starts transcribing.
+To cancel, tap twice after the indicator switches from recording to
+transcribing.
 
 Use `/voice-settings` in OpenCode TUI to choose the push-to-talk mouse button
 and enable, disable, or reorder speech languages. The menu lists all 100

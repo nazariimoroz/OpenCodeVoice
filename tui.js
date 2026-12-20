@@ -1,11 +1,12 @@
 import { spawn } from "node:child_process"
-import { existsSync } from "node:fs"
+import { existsSync, watch } from "node:fs"
 import { join } from "node:path"
-import { createInterface } from "node:readline"
 import { fileURLToPath } from "node:url"
 import { Plugin } from "@opencode/plugin/tui"
 import { jsx } from "@opentui/solid/jsx-runtime"
 import { createSignal, Show } from "solid-js"
+import { createLease, observeTerminalFocus, windowsIdentity } from "./arbitration.js"
+import { brokerEndpoint, connectBroker, workerProcess } from "./broker.js"
 import { createDelivery } from "./delivery.js"
 import { buttonLabel, createVoiceSettings } from "./settings.js"
 
@@ -25,7 +26,9 @@ export default Plugin.define({
     const settings = createVoiceSettings(context)
     // Keep the worker's settings fixed for this run, even if a recording is in progress when saving.
     const { button, languages } = settings.read()
-    const trigger = buttonLabel(button)
+    let trigger = buttonLabel(button)
+    let sharedStatus = "Starting"
+    let owning = false
     let status = "Starting"
     let backend = "unknown"
     const [activity, setActivity] = createSignal()
@@ -75,69 +78,168 @@ export default Plugin.define({
 
     const device = ["auto", "cpu", "cuda", "intel"].includes(context.options.device)
       ? context.options.device : "auto"
-    const worker = spawn(python, ["-u", "worker.py", "--device", device, "--button", button, "--languages", languages.join(",")], {
-      cwd: root,
-      env: { ...process.env, HF_HUB_CACHE: join(root, ".models"), DO_NOT_TRACK: "1", HF_HUB_DISABLE_TELEMETRY: "1" },
-      windowsHide: true,
-      stdio: ["pipe", "pipe", "ignore"],
-    })
-    const lines = createInterface({ input: worker.stdout })
-    const receive = createDelivery(context, notify)
     let disposed = false
-    let stopped = false
+    let lease
+    let timer
+    let watcher
+    let wake
+    let pendingFocus = false
+    let disconnect
+    let competitor
     let recording
     const transcribing = new Set()
-    const stopIndicator = () => {
-      stopped = true
+    let receive = createDelivery(context, notify)
+
+    function clearActivity() {
       recording = undefined
       transcribing.clear()
       receive.dispose()
+      // Replacing the receiver also discards its pending draft routes.
+      receive = createDelivery(context, notify)
       setActivity(undefined)
     }
 
-    worker.stdin.on("error", () => {})
-    worker.on("error", (error) => {
-      stopIndicator()
-      status = error.message
-      if (!disposed) notify(`OpenCode Voice: ${status}`)
-    })
-    worker.on("exit", (code) => {
-      stopIndicator()
-      if (code === 0) status = "Worker stopped"
-      if (!disposed && code !== 0) notify(`OpenCode Voice stopped (${code ?? "signal"}).`)
-    })
-    lines.on("line", (line) => {
-      let event
-      try { event = JSON.parse(line) } catch { return }
-      if (disposed || !event || typeof event !== "object") return
-      if (event.type === "backend") backend = event.text
-      if (event.type === "ready") status = `Ready — hold ${trigger}`
-      if (event.type === "down") status = `${trigger} pressed — capturing`
-      if (event.type === "processing") status = `${trigger} released — recognizing`
-      if (event.type === "error") status = event.text
-      if (!stopped && Number.isSafeInteger(event.id)) {
-        if (event.type === "error" && event.id === 0) stopIndicator()
-        else if (event.id > 0) {
-          if (event.type === "down") recording = event.id
-          if (["up", "processing", "error", "text", "cancelled"].includes(event.type)) {
-            if (recording === event.id) recording = undefined
+    function checkOwner() {
+      if (disposed) return false
+      try {
+        const election = lease.election()
+        if (election.owns) {
+          if (!owning || election.competitor !== competitor) {
+            clearActivity()
+            status = sharedStatus
           }
-          if (event.type === "processing") transcribing.add(event.id)
-          if (["text", "error", "cancelled"].includes(event.type)) transcribing.delete(event.id)
-          setActivity(recording === undefined
-            ? transcribing.size ? "transcribing" : undefined
-            : transcribing.size ? "both" : "recording")
+          owning = true
+          competitor = election.competitor
+          return election
         }
+        status = "Waiting — another OpenCode TUI owns the mouse button"
+      } catch {
+        status = "Mouse ownership unavailable"
       }
-      status = receive(event) ?? status
-    })
-    lines.on("close", stopIndicator)
-    return () => {
-      disposed = true
-      removeIndicator()
-      lines.close()
-      worker.stdin.end()
-      worker.kill()
+      if (owning) clearActivity()
+      owning = false
+      return false
     }
+
+    const startWorker = workerProcess(() => spawn(
+      python, ["-u", "worker.py", "--device", device, "--button", button, "--languages", languages.join(",")], {
+        cwd: root,
+        env: { ...process.env, HF_HUB_CACHE: join(root, ".models"), DO_NOT_TRACK: "1", HF_HUB_DISABLE_TELEMETRY: "1" },
+        windowsHide: true,
+        stdio: ["pipe", "pipe", "ignore"],
+      },
+    ))
+
+    function onEvent(event, startedWith) {
+      if (disposed || !Number.isSafeInteger(event?.id)) return
+      if (event.id === 0) {
+        if (event.type === "settings") trigger = buttonLabel(event.button)
+        if (event.type === "backend") backend = event.text
+        if (event.type === "ready") sharedStatus = `Ready — hold ${trigger}`
+        if (["starting", "error", "stopped"].includes(event.type)) {
+          sharedStatus = event.text
+          clearActivity()
+        }
+        const owner = checkOwner()
+        if (owner && ["ready", "starting", "error", "stopped"].includes(event.type)) {
+          status = sharedStatus
+          if (event.type === "error") receive(event)
+        }
+        return
+      }
+      // A pipe message may already be queued when ownership changes. Recheck
+      // locally before even capturing a draft route, and again for the result.
+      const owner = checkOwner()
+      if (!owner || owner.competitor !== startedWith) return
+      if (event.type === "down") {
+        status = `${trigger} pressed — capturing`
+        recording = event.id
+      }
+      if (event.type === "processing") {
+        status = `${trigger} released — recognizing`
+        transcribing.add(event.id)
+      }
+      if (event.type === "error") status = event.text
+      if (["up", "processing", "error", "text", "cancelled"].includes(event.type) && recording === event.id) {
+        recording = undefined
+      }
+      if (["text", "error", "cancelled"].includes(event.type)) transcribing.delete(event.id)
+      setActivity(recording === undefined
+        ? transcribing.size ? "transcribing" : undefined
+        : transcribing.size ? "both" : "recording")
+      status = receive(event) ?? status
+    }
+
+    function tick() {
+      try {
+        if (!lease.renew()) clearActivity()
+      } catch {
+        clearActivity()
+        status = "Mouse ownership unavailable"
+        return
+      }
+      checkOwner()
+    }
+
+    function onFocus() {
+      if (disposed) return
+      pendingFocus = true
+      if (!lease) return
+      try {
+        lease.focus()
+        pendingFocus = false
+        checkOwner()
+      } catch {
+        clearActivity()
+        status = "Could not report terminal focus"
+      }
+    }
+    const stopObserving = observeTerminalFocus(context.renderer, onFocus)
+
+    function dispose() {
+      if (disposed) return
+      disposed = true
+      stopObserving()
+      clearInterval(timer)
+      clearTimeout(wake)
+      watcher?.close()
+      disconnect?.()
+      clearActivity()
+      lease?.close()
+      removeIndicator()
+    }
+    // Return the official Plugin.define cleanup synchronously, including while
+    // the Windows identity lookup is in flight.
+    windowsIdentity().then((identity) => {
+      if (disposed) return
+      lease = createLease(identity, dispose)
+      try {
+        watcher = watch(identity.directory, { persistent: false }, (event, name) => {
+          if (disposed || wake || (name && (event !== "rename" || !/\.(focus|lease)$/.test(name)))) return
+          wake = setTimeout(() => {
+            wake = undefined
+            checkOwner()
+          }, 10)
+        })
+        watcher.on("error", () => watcher.close())
+      } catch { /* The poll and pre-delivery checks still apply. */ }
+      timer = setInterval(tick, 250)
+      timer.unref?.()
+      if (pendingFocus) onFocus()
+      tick()
+      disconnect = connectBroker({
+        ...brokerEndpoint(identity.directory), lease, button, startWorker, onEvent,
+        onDisconnect() {
+          backend = "unknown"
+          status = sharedStatus = "Reconnecting to OpenCode Voice"
+          clearActivity()
+        },
+      })
+    }).catch((error) => {
+      if (disposed) return
+      status = "Mouse ownership unavailable"
+      notify(`OpenCode Voice: ${error.message}`)
+    })
+    return dispose
   },
 })

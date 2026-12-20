@@ -30,6 +30,7 @@ TARGET_RATE = 16000
 MIN_SECONDS = 0.2
 TAP_MAX_SECONDS = 0.18
 DOUBLE_TAP_GAP = 0.35
+RELEASE_GRACE = 0.14
 
 
 def emit(kind, id_, text=None):
@@ -49,6 +50,7 @@ class Hold:
     released: threading.Event = field(default_factory=threading.Event)
     cancelled: threading.Event = field(default_factory=threading.Event)
     tap: bool = False
+    release_deadline: float | None = None
     _pending: tuple | None = None
     _lock: threading.Lock = field(default_factory=threading.Lock)
 
@@ -81,44 +83,74 @@ class ButtonState:
     def __init__(self, events, button="back", *, clock=time.monotonic):
         self.events = events
         self.down, self.up, self.xbutton = MOUSE_BUTTONS[button]
-        self.active = None
-        self.next_id = 1
         self.clock = clock
-        self.pressed_at = None
-        self.previous_tap_up = None
-        self.latest_hold = None
+        self.pressed = False
 
     def handle(self, message, mouse_data):
         if message not in (self.down, self.up):
             return False
         if self.xbutton is not None and (mouse_data >> 16) & 0xFFFF != self.xbutton:
             return False
-        if message == self.down:
-            if self.active is None:
-                self.active = Hold(self.next_id)
-                self.next_id += 1
-                self.pressed_at = self.clock()
-                self.events.put(("down", self.active))
-        elif self.active is not None:
-            hold, self.active = self.active, None
-            now = self.clock()
-            hold.tap = now - self.pressed_at <= TAP_MAX_SECONDS
-            hold.released.set()
-            self.events.put(("up", hold))
-            if not hold.tap:
-                self.latest_hold = hold
-                self.previous_tap_up = None
-            elif self.latest_hold is not None:
-                if (
-                    self.previous_tap_up is not None
-                    and self.pressed_at - self.previous_tap_up <= DOUBLE_TAP_GAP
-                ):
-                    self.latest_hold.cancelled.set()
-                    self.events.put(("cancelled", self.latest_hold))
-                    self.latest_hold = self.previous_tap_up = None
-                else:
-                    self.previous_tap_up = now
+        pressed = message == self.down
+        if pressed != self.pressed:
+            self.pressed = pressed
+            self.events.put(("down" if pressed else "up", self.clock()))
         return True
+
+
+def protected_events(events, clock=time.monotonic):
+    """Translate physical edges into logical holds on the capture thread."""
+    hold = latest_hold = previous_tap_up = None
+    next_id = 1
+    pressed_at = 0.0
+    while True:
+        deadline = hold.release_deadline if hold else None
+        try:
+            if deadline is None:
+                item = events.get()
+            else:
+                item = events.get(timeout=max(0.0, deadline - clock()))
+        except queue.Empty:
+            # No repress was queued by the deadline.
+            item = ("expire", deadline)
+        if item is None:
+            if hold is not None:
+                hold.released.set()
+            return
+        kind, now = item
+        if deadline is not None and now >= deadline:
+            hold.released.set()
+            latest_hold, hold = hold, None
+            yield "up", latest_hold
+        if kind == "down":
+            if hold is not None:
+                hold.release_deadline = None
+                continue
+            hold = Hold(next_id)
+            next_id += 1
+            pressed_at = now
+            yield "down", hold
+        elif kind == "up" and hold is not None:
+            # Short presses remain discrete cancellation taps. Once a press
+            # qualifies as a recording, every brief gap may join that hold.
+            if now - pressed_at > TAP_MAX_SECONDS:
+                previous_tap_up = None
+                hold.release_deadline = now + RELEASE_GRACE
+                continue
+            tap, hold = hold, None
+            tap.tap = True
+            tap.released.set()
+            cancelled = None
+            if latest_hold is not None:
+                if previous_tap_up is not None and pressed_at - previous_tap_up <= DOUBLE_TAP_GAP:
+                    latest_hold.cancelled.set()
+                    cancelled = latest_hold
+                    latest_hold = previous_tap_up = None
+                else:
+                    previous_tap_up = now
+            yield "up", tap
+            if cancelled is not None:
+                yield "cancelled", cancelled
 
 
 @contextmanager
@@ -150,7 +182,8 @@ def open_capture(sd, hold, chunks):
         rate = int(device["default_samplerate"])
 
     def callback(indata, frames, time_info, status):
-        if not hold.released.is_set():
+        deadline = hold.release_deadline
+        if not hold.released.is_set() and (deadline is None or time.monotonic() < deadline):
             chunks.append(indata[:, 0].copy())
 
     stream = sd.InputStream(
@@ -165,17 +198,11 @@ def open_capture(sd, hold, chunks):
     return stream, rate
 
 
-def capture_loop(events, jobs, sd, send=emit):
+def capture_loop(logical_events, jobs, sd, send=emit):
     stream = failure = None
     chunks = []
     rate = TARGET_RATE
-    while True:
-        item = events.get()
-        if item is None:
-            if stream is not None:
-                stream.close()
-            return
-        kind, hold = item
+    for kind, hold in logical_events:
         if kind == "cancelled":
             hold.finish_cancellation(send)
             continue
@@ -205,6 +232,8 @@ def capture_loop(events, jobs, sd, send=emit):
             else:
                 hold.enqueue(jobs, send, chunks, rate)
         chunks = []
+    if stream is not None:
+        stream.close()
 
 
 def resample(samples, rate, av, np):
@@ -410,8 +439,6 @@ def run_hook(button):
             dispatch(ctypes.byref(msg))
     finally:
         unhook(hook)
-        if button.active is not None:
-            button.active.released.set()
 
 
 def main():
@@ -477,7 +504,9 @@ def run_worker(args):
             emit(*event)
 
     writer = threading.Thread(target=write_output, daemon=True)
-    capture = threading.Thread(target=capture_loop, args=(events, jobs, sd, send), daemon=True)
+    capture = threading.Thread(
+        target=capture_loop, args=(protected_events(events), jobs, sd, send), daemon=True
+    )
     transcription = threading.Thread(
         target=transcribe_loop, args=(jobs, model_factory, av, np, devices, args.languages, send),
         daemon=True,
